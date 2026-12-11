@@ -1,0 +1,22 @@
+name: XENO Audit CLI CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  audit-and-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: Run XENO Audit CLI & Benchmark
+        run: |
+          chmod +x scripts/pre_agentic_fetch.sh
+          python3 xeno_audit.py --rows 8192 --cols 4096 --sparsity 0.30 --bench-iters 1000 | tee audit_report.json
