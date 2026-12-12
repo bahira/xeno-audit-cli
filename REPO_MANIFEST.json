@@ -1,0 +1,11 @@
+{
+  "name": "xeno-audit-cli",
+  "owner": "bahira",
+  "visibility": "public",
+  "role": "Standalone XENO & XPv4 readiness audit CLI, OmniBridge JSON telemetry summarizer, and zero-token gh CLI collector",
+  "test_cmd": "python3 xeno_audit.py --rows 4096 --cols 4096 --sparsity 0.35",
+  "public_urls": {
+    "github_pages": "https://bahira.github.io/xeno-audit-cli/"
+  },
+  "key_files": ["xeno_audit.py", "scripts/pre_agentic_fetch.sh", "docs/index.html"]
+}
