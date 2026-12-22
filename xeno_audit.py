@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, hashlib, json, math, pathlib, time
+import argparse, hashlib, json, math, pathlib, sys, time
 
 VERSION = "0.3.0"
 
@@ -50,11 +50,201 @@ def verify_receipt(json_path: str) -> dict:
     p = pathlib.Path(json_path)
     if not p.exists():
         return {"valid": False, "error": f"File not found: {json_path}"}
-    data = json.loads(p.read_text(encoding="utf-8"))
+    if not p.is_file():
+        return {"valid": False, "error": f"Not a file: {json_path}"}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {"valid": False, "error": f"Invalid JSON: {exc}"}
+    if not isinstance(data, dict):
+        return {"valid": False, "error": "Receipt JSON root must be an object"}
     claimed = data.get("receipt_sha256", "")
     body = {k: v for k, v in data.items() if k != "receipt_sha256"}
     computed = canonical_sha256(body)
-    return {"valid": bool(claimed) and claimed == computed, "claimed_sha256": claimed, "computed_sha256": computed}
+    valid = isinstance(claimed, str) and bool(claimed) and claimed == computed
+    return {"valid": valid, "claimed_sha256": claimed, "computed_sha256": computed}
+
+def _is_numeric(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+def _is_finite_numeric(value) -> bool:
+    if not _is_numeric(value):
+        return False
+    if isinstance(value, int):
+        return True
+    return math.isfinite(value)
+
+def _json_safe(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+def _same_scalar(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, str) or isinstance(b, str):
+        return isinstance(a, str) and isinstance(b, str) and a == b
+    if a is None or b is None:
+        return a is None and b is None
+    if _is_numeric(a) and _is_numeric(b):
+        if not (_is_finite_numeric(a) and _is_finite_numeric(b)):
+            return False
+        if isinstance(a, int) and isinstance(b, int):
+            return a == b
+        try:
+            fa, fb = float(a), float(b)
+        except OverflowError:
+            return False
+        return math.isfinite(fa) and math.isfinite(fb) and fa == fb
+    return False
+
+def _record_value(store: dict, conflicts: set, key: str, value) -> None:
+    if key in conflicts:
+        return
+    if key not in store:
+        store[key] = value
+    elif not _same_scalar(store[key], value):
+        conflicts.add(key)
+        store.pop(key, None)
+
+def _flatten_receipt(obj: dict, dotted: dict, dotted_conflicts: set, leaf: dict, leaf_conflicts: set, prefix: str = "") -> None:
+    for k, v in obj.items():
+        key_str = str(k)
+        full_key = f"{prefix}.{key_str}" if prefix else key_str
+        if isinstance(v, dict):
+            _flatten_receipt(v, dotted, dotted_conflicts, leaf, leaf_conflicts, full_key)
+        elif v is None or isinstance(v, (bool, int, float, str)):
+            _record_value(dotted, dotted_conflicts, full_key, v)
+            _record_value(leaf, leaf_conflicts, key_str, v)
+
+def _match_claim(claimed, observed, tol: float) -> tuple[bool, str, float | None]:
+    if not (claimed is None or isinstance(claimed, (bool, int, float, str))):
+        return False, "unsupported_claim_type", None
+    if isinstance(claimed, bool):
+        if isinstance(observed, bool) and claimed is observed:
+            return True, "", None
+        return False, "type_mismatch" if not isinstance(observed, bool) else "bool_mismatch", None
+    if isinstance(observed, bool):
+        return False, "type_mismatch", None
+    if isinstance(claimed, str):
+        if isinstance(observed, str) and claimed == observed:
+            return True, "", None
+        return False, "type_mismatch" if not isinstance(observed, str) else "string_mismatch", None
+    if claimed is None:
+        if observed is None:
+            return True, "", None
+        return False, "type_mismatch", None
+    if _is_numeric(claimed):
+        if not _is_numeric(observed):
+            return False, "type_mismatch", None
+        if not _is_finite_numeric(claimed):
+            return False, "non_finite_claim", None
+        if not _is_finite_numeric(observed):
+            return False, "non_finite_receipt_value", None
+        if isinstance(claimed, int) and isinstance(observed, int):
+            diff = abs(claimed - observed)
+            if diff <= tol:
+                return True, "", float(diff) if diff <= sys.float_info.max else None
+            return False, "numeric_mismatch", float(diff) if diff <= sys.float_info.max else None
+        try:
+            fa, fb = float(claimed), float(observed)
+        except OverflowError:
+            return False, "non_finite_numeric", None
+        if not math.isfinite(fa):
+            return False, "non_finite_claim", None
+        if not math.isfinite(fb):
+            return False, "non_finite_receipt_value", None
+        diff = abs(fa - fb)
+        if not math.isfinite(diff):
+            return False, "numeric_mismatch", None
+        if diff <= tol:
+            return True, "", diff
+        return False, "numeric_mismatch", diff
+    return False, "unsupported_claim_type", None
+
+def ground_claims_against_receipts(claims: dict, receipt_paths: list[str], *, tol: float = 1e-6) -> dict:
+    if not isinstance(claims, dict):
+        raise TypeError("claims must be a dict")
+    if isinstance(tol, bool) or not isinstance(tol, (int, float)) or not math.isfinite(tol) or tol < 0:
+        raise ValueError("tol must be a finite non-negative number")
+
+    tampered_receipts: list[dict] = []
+    verified_receipts: list[str] = []
+    dotted: dict = {}
+    dotted_conflicts: set = set()
+    leaf: dict = {}
+    leaf_conflicts: set = set()
+
+    for rp in receipt_paths:
+        vr = verify_receipt(rp)
+        if not vr.get("valid"):
+            if "error" in vr:
+                reason = vr["error"]
+            elif not isinstance(vr.get("claimed_sha256"), str) or not vr.get("claimed_sha256"):
+                reason = "unsigned_receipt"
+            else:
+                reason = "sha256_mismatch"
+            tampered_receipts.append({"path": rp, "reason": reason})
+            continue
+        try:
+            data = json.loads(pathlib.Path(rp).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            tampered_receipts.append({"path": rp, "reason": f"Invalid JSON: {exc}"})
+            continue
+        if not isinstance(data, dict):
+            tampered_receipts.append({"path": rp, "reason": "Receipt JSON root must be an object"})
+            continue
+        body = {k: v for k, v in data.items() if k != "receipt_sha256"}
+        if canonical_sha256(body) != vr.get("computed_sha256"):
+            tampered_receipts.append({"path": rp, "reason": "sha256_changed_during_read"})
+            continue
+        verified_receipts.append(rp)
+        _flatten_receipt(data, dotted, dotted_conflicts, leaf, leaf_conflicts)
+
+    ungrounded_claims: list[dict] = []
+    grounded_count = 0
+
+    for key, claimed_val in claims.items():
+        if key in dotted:
+            observed_val = dotted[key]
+        elif key in dotted_conflicts:
+            ungrounded_claims.append({"key": key, "claimed": _json_safe(claimed_val), "reason": "ambiguous_key"})
+            continue
+        elif key in leaf:
+            observed_val = leaf[key]
+        elif key in leaf_conflicts:
+            ungrounded_claims.append({"key": key, "claimed": _json_safe(claimed_val), "reason": "ambiguous_key"})
+            continue
+        else:
+            ungrounded_claims.append({"key": key, "claimed": _json_safe(claimed_val), "reason": "missing_key"})
+            continue
+
+        ok, reason, diff = _match_claim(claimed_val, observed_val, tol)
+        if ok:
+            grounded_count += 1
+        else:
+            entry = {
+                "key": key,
+                "claimed": _json_safe(claimed_val),
+                "observed": _json_safe(observed_val),
+                "reason": reason,
+            }
+            if diff is not None:
+                entry["abs_diff"] = diff
+                entry["tol"] = tol
+            ungrounded_claims.append(entry)
+
+    passed = (len(tampered_receipts) == 0) and (len(ungrounded_claims) == 0)
+    return {
+        "tool": "xeno-audit-cli",
+        "version": VERSION,
+        "passed": passed,
+        "grounded_count": grounded_count,
+        "total_claims": len(claims),
+        "ungrounded_claims": ungrounded_claims,
+        "tampered_receipts": tampered_receipts,
+        "verified_receipts": verified_receipts,
+    }
 
 def summarize_bridge(json_path: str) -> dict:
     p = pathlib.Path(json_path)
@@ -82,7 +272,35 @@ def main():
     p.add_argument("--eta-kernel", type=float, default=1.0)
     p.add_argument("--sign", action="store_true", help="Attach deterministic SHA-256 receipt")
     p.add_argument("--verify-receipt", type=str, default="", help="Verify a signed JSON receipt offline")
+    p.add_argument("--ground-claims", type=str, default="", help="Verify claims JSON against signed receipt JSON files")
+    p.add_argument("--receipts", nargs="+", default=[], help="Signed receipt JSON files for --ground-claims")
+    p.add_argument("--tol", type=float, default=1e-6, help="Absolute numeric tolerance for --ground-claims")
     a = p.parse_args()
+    if a.ground_claims:
+        try:
+            claims_path = pathlib.Path(a.ground_claims)
+            if not claims_path.is_file():
+                raise ValueError(f"Claims file not found: {a.ground_claims}")
+            claims = json.loads(claims_path.read_text(encoding="utf-8"))
+            if not isinstance(claims, dict):
+                raise ValueError("Claims JSON root must be an object")
+            if not a.receipts:
+                raise ValueError("--receipts is required with --ground-claims")
+            rep = ground_claims_against_receipts(claims, a.receipts, tol=a.tol)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            rep = {
+                "tool": "xeno-audit-cli",
+                "version": VERSION,
+                "passed": False,
+                "grounded_count": 0,
+                "total_claims": 0,
+                "ungrounded_claims": [],
+                "tampered_receipts": [],
+                "verified_receipts": [],
+                "error": str(exc),
+            }
+        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
+        sys.exit(0 if rep["passed"] else 1)
     if a.verify_receipt:
         print(json.dumps(verify_receipt(a.verify_receipt), indent=2))
         return
