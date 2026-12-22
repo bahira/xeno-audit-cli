@@ -3,31 +3,73 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>XENO Audit CLI — Ecosystem Telemetry & DOI Showcase</title>
+<title>XENO Audit CLI — Receipt Grounding &amp; Telemetry</title>
 <style>
-  :root { --bg:#0b0f19; --card:#131b2e; --border:#1e293b; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --emerald:#34d399; }
+  :root { --bg:#0b0f19; --card:#131b2e; --border:#1e293b; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --emerald:#34d399; --amber:#fbbf24; }
   body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); line-height:1.6; }
   .wrap { max-width:920px; margin:0 auto; padding:48px 20px; }
   h1 { font-size:2.2rem; margin:0 0 8px; }
+  h3 { margin:0 0 10px; }
   .sub { color:var(--muted); margin-bottom:24px; }
   .badges { margin-bottom:28px; display:flex; gap:12px; flex-wrap:wrap; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:24px; margin-bottom:20px; }
+  .pill { display:inline-block; font-size:0.78rem; padding:2px 10px; border-radius:999px; border:1px solid var(--border); margin-right:6px; margin-bottom:8px; color:var(--emerald); }
+  .pill.info { color:var(--accent); }
+  .pill.warn { color:var(--amber); }
+  pre { background:#060913; border:1px solid var(--border); border-radius:8px; padding:14px 16px; overflow-x:auto; font-size:0.88rem; }
+  code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+  ul { margin:0; padding-left:1.25rem; color:var(--muted); }
+  li { margin-bottom:6px; }
   a { color:var(--accent); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  footer { margin-top:32px; color:var(--muted); font-size:0.85rem; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>XENO Audit CLI & Telemetry</h1>
-  <p class="sub">OmniBridge Pipeline Verifier & Ecosystem Zenodo Citations</p>
+  <h1>XENO Audit CLI &amp; Telemetry</h1>
+  <p class="sub">Zero-Materialization Readiness Auditor, Receipt-Grounding Hard-Veto Gate &amp; Zenodo Citations</p>
   <div class="badges">
     <a href="https://doi.org/10.5281/zenodo.25120890"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25120890.svg" alt="DOI 10.5281/zenodo.25120890"></a>
     <a href="https://doi.org/10.5281/zenodo.25120894"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25120894.svg" alt="DOI 10.5281/zenodo.25120894"></a>
     <a href="https://doi.org/10.5281/zenodo.25120896"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25120896.svg" alt="DOI 10.5281/zenodo.25120896"></a>
   </div>
+
+  <div class="card">
+    <h3>Receipt Grounding Hard-Veto Auditor (<code>f315a5b</code>, 2026-12-22)</h3>
+    <div>
+      <span class="pill">pytest 7/7 PASS</span>
+      <span class="pill info">CI 50966563289 PASS</span>
+      <span class="pill warn">Hard Veto Exit 1</span>
+    </div>
+    <p>Inspired by Model Specializer (<code>arXiv:2612.25603v2</code>): <code>verify_receipt()</code> and <code>ground_claims_against_receipts(..., tol=1e-6)</code> exhaustively report every <code>ungrounded_claims</code> and <code>tampered_receipts</code> entry, strictly distinguish <code>bool</code> from <code>int</code>, and reject <code>NaN</code>/<code>Inf</code>.</p>
+    <pre><code>python3 xeno_audit.py --ground-claims claims.json --receipts receipts.json --tol 1e-6
+# exits 0 if all claims match untampered receipts within tol, 1 otherwise</code></pre>
+  </div>
+
   <div class="card">
     <h3>Ecosystem DOI Citations</h3>
-    <p>All core repositories are archived with immutable Zenodo DOIs and verifiable fast-path telemetry.</p>
+    <p>Core repositories are archived with immutable Zenodo DOIs and verifiable CI telemetry. Cross-ecosystem links:</p>
+    <ul>
+      <li><a href="https://bahira.github.io/">XENO Silicon Studio (Central Hub)</a></li>
+      <li><a href="https://bahira.github.io/superspear/dashboard.html">PULSE v2 Live Observatory (superspear)</a></li>
+      <li><a href="https://github.com/bahira/xeno">bahira/xeno</a> &middot; <a href="https://github.com/bahira/xeno-lang">bahira/xeno-lang</a> &middot; <a href="https://github.com/bahira/SpearVM">bahira/SpearVM</a> &middot; <a href="https://github.com/bahira/brainlab">bahira/brainlab</a></li>
+    </ul>
   </div>
+
+  <div class="card">
+    <h3>Honest Limits</h3>
+    <ul>
+      <li>Receipt grounding verifies schema, numeric tolerance (<code>tol</code>), and hash integrity against supplied JSON files; it does not re-run the originating benchmark or provide hardware attestation.</li>
+      <li>Grounding checks run strictly offline on local artifacts.</li>
+      <li><code>bool</code> values never match numeric targets, and non-finite floats (<code>NaN</code>/<code>Inf</code>) are always rejected.</li>
+    </ul>
+  </div>
+
+  <footer>
+    <span>xeno-audit-cli &middot; Updated <code>2026-12-22</code> &middot; Zero external CDN</span>
+    <span><a href="https://github.com/bahira/xeno-audit-cli">Source on GitHub</a> &middot; <a href="https://bahira.github.io/">Ecosystem Hub</a></span>
+  </footer>
 </div>
 </body>
 </html>
