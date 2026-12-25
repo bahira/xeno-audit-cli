@@ -1,6 +1,24 @@
-# Commercial License — xeno-audit-cli
+# Commercial services — xeno-audit-cli
 
-Dual-licensed: Open Source (AGPLv3) or Commercial License for proprietary/enterprise production.
-- Express Audit: 99 EUR
-- Indie/Startup: $499/yr | Enterprise: $2,490/yr
-Portal: https://ko-fi.com/bahira | Contact: romain@xaartaz.com
+## Open-source license
+
+The source code in this repository is licensed under the MIT License.
+See [LICENSE](LICENSE). This file does not replace, restrict, or add
+conditions to that license.
+
+## Commercial services
+
+Commercial support and bespoke engineering are available by separate written
+agreement. Possible engagements include:
+
+- Express AI/AVX2 readiness audits (€99).
+- Custom receipt-grounding pipelines and CI governance integration.
+- Enterprise support and bespoke benchmarking.
+
+No paid plan or commercial agreement is required to use, modify, or distribute
+the MIT-licensed code, subject to the terms of the MIT License.
+
+For inquiries or sponsorship:
+
+- Ko-fi: https://ko-fi.com/bahira
+- Email: romain@levier-ia.fr
