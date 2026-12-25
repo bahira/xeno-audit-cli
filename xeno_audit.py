@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-import argparse, hashlib, json, math, pathlib, sys, time
+import argparse, hashlib, json, math, pathlib, re, sys, time
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 def canonical_sha256(payload: dict) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -258,6 +258,120 @@ def summarize_bridge(json_path: str) -> dict:
         counts[st] = counts.get(st, 0) + 1
     return {"tool": "xeno-audit-cli", "version": VERSION, "total_jobs": len(jobs), "status_counts": counts}
 
+_REPRO_HEADER = re.compile(r"^#\s+\S+\s+on\s+\S+.*$")
+_REPRO_WALL = re.compile(r"^wall\s+[\d.]+\s*s,\s*max RSS\s+\d+\s*KB\s*$")
+_REPRO_TIME = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?\s*(?:ns|us|µs|ms|s)\b")
+_REPRO_NUM = re.compile(r"(?<![A-Za-z_])(?:[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?|[-+]?(?:nan|NaN|NAN|inf|Inf|INF))(?![A-Za-z_])")
+
+def normalize_repro_output(text: str) -> list[str]:
+    """Strip CI header, /usr/bin/time wall/RSS footer, and mask timing tokens as <T>."""
+    lines: list[str] = []
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.rstrip()
+        if _REPRO_HEADER.match(line) or _REPRO_WALL.match(line):
+            continue
+        lines.append(_REPRO_TIME.sub("<T>", line))
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+def _repro_line_close(ref: str, cur: str, atol: float, rtol: float) -> bool:
+    if ref == cur:
+        return True
+    if atol == 0.0 and rtol == 0.0:
+        return False
+    if _REPRO_NUM.split(ref) != _REPRO_NUM.split(cur):
+        return False
+    ref_nums = _REPRO_NUM.findall(ref)
+    cur_nums = _REPRO_NUM.findall(cur)
+    if len(ref_nums) != len(cur_nums):
+        return False
+    for r_tok, c_tok in zip(ref_nums, cur_nums):
+        try:
+            rf = float(r_tok)
+            cf = float(c_tok)
+        except ValueError:
+            return False
+        if not (math.isfinite(rf) and math.isfinite(cf)):
+            return False
+        if abs(cf - rf) > atol + rtol * abs(rf):
+            return False
+    return True
+
+def compare_repro_outputs(
+    ref_text: str,
+    cur_text: str,
+    atol: float = 0.0,
+    rtol: float = 0.0,
+    max_diffs: int = 20,
+) -> dict:
+    """Compare two benchmark stdout captures after timing/header normalization."""
+    if not (math.isfinite(atol) and atol >= 0.0 and math.isfinite(rtol) and rtol >= 0.0):
+        raise ValueError("atol and rtol must be finite and >= 0")
+    ref_lines = normalize_repro_output(ref_text)
+    cur_lines = normalize_repro_output(cur_text)
+    total = max(len(ref_lines), len(cur_lines))
+    tolerated = 0
+    diff_count = 0
+    diffs: list[dict] = []
+    for i in range(total):
+        r = ref_lines[i] if i < len(ref_lines) else "<absent>"
+        c = cur_lines[i] if i < len(cur_lines) else "<absent>"
+        if r == c:
+            continue
+        if r != "<absent>" and c != "<absent>" and _repro_line_close(r, c, atol, rtol):
+            tolerated += 1
+            continue
+        diff_count += 1
+        if len(diffs) < max_diffs:
+            diffs.append({"line": i + 1, "ref": r, "cur": c})
+    passed = diff_count == 0
+    return {
+        "tool": "xeno-audit-cli",
+        "version": VERSION,
+        "passed": passed,
+        "status": "IDENTICAL" if passed else "DIFFERS",
+        "lines_compared": total,
+        "tolerated_lines": tolerated,
+        "diff_count": diff_count,
+        "atol": atol,
+        "rtol": rtol,
+        "diffs": diffs,
+    }
+
+def predict_bf16_ratio_analytic(
+    entropy_bits: float,
+    exc_rate: float = 0.0,
+    padding: float = 1.0,
+) -> dict:
+    """Analytic N-09 XENO BF16 ratio predictor: ratio = P*(0.5 + H/16 + 0.0031 + 1.5*p_exc)."""
+    if not (math.isfinite(entropy_bits) and 0.0 <= entropy_bits <= 8.0):
+        raise ValueError("entropy_bits must be finite and in [0, 8]")
+    if not (math.isfinite(exc_rate) and 0.0 <= exc_rate <= 1.0):
+        raise ValueError("exc_rate must be finite and in [0, 1]")
+    if not (math.isfinite(padding) and padding >= 1.0):
+        raise ValueError("padding must be finite and >= 1.0")
+    v6_ratio = padding * (0.5 + entropy_bits / 16.0 + 0.0031 + 1.5 * exc_rate)
+    v7_ratio = padding * (0.75 + 0.0011 + 1.5 * exc_rate)
+    raw_ratio = padding * (1.0 + 16.0 / 32768.0)
+    mode, best_ratio = min(
+        (("v6_rans", v6_ratio), ("v7_nibble", v7_ratio), ("raw", raw_ratio)),
+        key=lambda item: item[1],
+    )
+    return {
+        "tool": "xeno-audit-cli",
+        "version": VERSION,
+        "model": "xeno_bf16_n09_analytic_v1",
+        "entropy_bits": round(entropy_bits, 6),
+        "exc_rate": round(exc_rate, 6),
+        "padding": round(padding, 6),
+        "v6_ratio": round(v6_ratio, 6),
+        "v7_ratio": round(v7_ratio, 6),
+        "raw_ratio": round(raw_ratio, 6),
+        "predicted_ratio": round(best_ratio, 6),
+        "best_mode": mode,
+    }
+
 def main():
     p = argparse.ArgumentParser(description="XENO & XPv4 Readiness Audit CLI")
     p.add_argument("--rows", type=int, default=4096)
@@ -274,8 +388,44 @@ def main():
     p.add_argument("--verify-receipt", type=str, default="", help="Verify a signed JSON receipt offline")
     p.add_argument("--ground-claims", type=str, default="", help="Verify claims JSON against signed receipt JSON files")
     p.add_argument("--receipts", nargs="+", default=[], help="Signed receipt JSON files for --ground-claims")
-    p.add_argument("--tol", type=float, default=1e-6, help="Absolute numeric tolerance for --ground-claims")
+    p.add_argument("--tol", type=float, default=1e-6, help="Absolute numeric tolerance for --ground-claims / --repro-diff")
+    p.add_argument("--rtol", type=float, default=0.0, help="Relative numeric tolerance for --repro-diff")
+    p.add_argument("--repro-diff", nargs=2, metavar=("REF", "CUR"), help="Normalize & diff two CI/local benchmark stdout captures")
+    p.add_argument("--predict-bf16-ratio", action="store_true", help="Compute analytic N-09 XENO BF16 compression ratio")
+    p.add_argument("--entropy-bits", type=float, default=2.62, help="Exponent-rank entropy H in [0, 8] for --predict-bf16-ratio")
+    p.add_argument("--exc-rate", type=float, default=0.0, help="Exception fraction p_exc in [0, 1] for --predict-bf16-ratio")
+    p.add_argument("--padding", type=float, default=1.0, help="Block padding factor P >= 1.0 for --predict-bf16-ratio")
     a = p.parse_args()
+    if a.repro_diff:
+        try:
+            ref_path, cur_path = pathlib.Path(a.repro_diff[0]), pathlib.Path(a.repro_diff[1])
+            if not ref_path.is_file():
+                raise ValueError(f"Reference file not found: {ref_path}")
+            if not cur_path.is_file():
+                raise ValueError(f"Current file not found: {cur_path}")
+            ref_text = ref_path.read_text(encoding="utf-8")
+            cur_text = cur_path.read_text(encoding="utf-8")
+            atol = 0.0 if a.tol == 1e-6 and "--tol" not in sys.argv else a.tol
+            rep = compare_repro_outputs(ref_text, cur_text, atol=atol, rtol=a.rtol)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            rep = {
+                "tool": "xeno-audit-cli",
+                "version": VERSION,
+                "passed": False,
+                "status": "ERROR",
+                "error": str(exc),
+            }
+        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
+        sys.exit(0 if rep["passed"] else 1)
+    if a.predict_bf16_ratio:
+        try:
+            rep = predict_bf16_ratio_analytic(a.entropy_bits, a.exc_rate, a.padding)
+        except ValueError as exc:
+            rep = {"tool": "xeno-audit-cli", "version": VERSION, "error": str(exc)}
+            print(json.dumps(rep, indent=2))
+            sys.exit(1)
+        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
+        return
     if a.ground_claims:
         try:
             claims_path = pathlib.Path(a.ground_claims)

@@ -51,6 +51,12 @@ Clean-room governance primitive inspired by Model Specializer (`arXiv:2612.25603
 python3 xeno_audit.py --ground-claims claims.json --receipts receipts.json --tol 1e-6
 # Exit code 0 if every claim is grounded against untampered receipts, 1 otherwise.
 
+python3 xeno_audit.py --repro-diff ref_ci.txt cur_local.txt --tol 1e-12 --sign
+# Normalizes CI headers, wall/RSS footers, and timing tokens; hard-veto exit 1 on DIFFERS.
+
+python3 xeno_audit.py --predict-bf16-ratio --entropy-bits 2.62 --exc-rate 0.0 --padding 1.0
+# Analytic N-09 XENO BF16 ratio estimator: P*(0.5 + H/16 + 0.0031 + 1.5*p_exc).
+
 pytest tests/ -v
 ```
 
