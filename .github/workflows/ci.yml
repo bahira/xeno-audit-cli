@@ -15,10 +15,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Install pytest
+        run: python3 -m pip install --upgrade pytest
       - name: Run XENO Audit CLI (Information Budget + SHA-256 Receipt)
         run: |
           python3 xeno_audit.py --budget --sign > audit_receipt.json
           cat audit_receipt.json
           python3 xeno_audit.py --verify-receipt audit_receipt.json
       - name: Run Information Budget & Receipt Unit Tests
-        run: python3 tests/test_audit_budget.py
+        run: |
+          python3 tests/test_audit_budget.py
+          pytest tests/ -v

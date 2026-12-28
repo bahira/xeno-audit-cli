@@ -291,3 +291,204 @@ def test_cli_end_to_end_exit_codes(tmp_path: pathlib.Path):
     proc_vr = _run_cli("--verify-receipt", str(r1))
     assert proc_vr.returncode == 0
     assert json.loads(proc_vr.stdout)["valid"] is True
+
+
+def test_verify_receipt_and_bridge_json_cli_exit_codes(tmp_path: pathlib.Path):
+    valid_path = _make_signed_receipt(tmp_path / "valid.json", {"score": 42, "ok": True})
+    proc_ok = _run_cli("--verify-receipt", str(valid_path))
+    assert proc_ok.returncode == 0
+    assert json.loads(proc_ok.stdout)["valid"] is True
+
+    # 1-bit signature flip -> rc=1
+    sig_flip = tmp_path / "sig_flip.json"
+    raw = json.loads(valid_path.read_text(encoding="utf-8"))
+    sig = raw["receipt_sha256"]
+    raw["receipt_sha256"] = sig[:-1] + format(int(sig[-1], 16) ^ 1, "x")
+    _write_json(sig_flip, raw)
+    proc_sig = _run_cli("--verify-receipt", str(sig_flip))
+    assert proc_sig.returncode == 1
+    assert json.loads(proc_sig.stdout)["valid"] is False
+
+    # Payload edit -> rc=1
+    pay_edit = tmp_path / "pay_edit.json"
+    raw2 = json.loads(valid_path.read_text(encoding="utf-8"))
+    raw2["score"] = 43
+    _write_json(pay_edit, raw2)
+    proc_pay = _run_cli("--verify-receipt", str(pay_edit))
+    assert proc_pay.returncode == 1
+    assert json.loads(proc_pay.stdout)["valid"] is False
+
+    # Unsigned, malformed JSON, non-dict JSON, missing file -> rc=1
+    unsigned = _write_json(tmp_path / "unsigned.json", {"score": 42})
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{broken", encoding="utf-8")
+    non_dict = _write_json(tmp_path / "arr.json", [1, 2])
+    missing = tmp_path / "missing.json"
+    for p in (unsigned, bad_json, non_dict, missing):
+        proc = _run_cli("--verify-receipt", str(p))
+        assert proc.returncode == 1, f"expected rc=1 for {p}"
+        assert json.loads(proc.stdout)["valid"] is False
+
+    # --bridge-json valid -> rc=0, missing/malformed -> rc=1
+    bridge_ok = _write_json(tmp_path / "bridge.json", {"jobs": [{"status": "done"}, {"Status": "DONE"}]})
+    p_bok = _run_cli("--bridge-json", str(bridge_ok))
+    assert p_bok.returncode == 0
+    assert json.loads(p_bok.stdout)["status_counts"] == {"DONE": 2}
+
+    p_bmiss = _run_cli("--bridge-json", str(missing))
+    assert p_bmiss.returncode == 1
+    assert "error" in json.loads(p_bmiss.stdout)
+
+    p_bbad = _run_cli("--bridge-json", str(bad_json))
+    assert p_bbad.returncode == 1
+    assert "error" in json.loads(p_bbad.stdout)
+
+
+def test_list_and_bracket_grounding_xlc_facts_contract(tmp_path: pathlib.Path):
+    # Matches xlc.facts.v1 + xeno_audit.py audit.shape structure
+    facts_receipt = _make_signed_receipt(
+        tmp_path / "facts.json",
+        {
+            "schema": "xlc.facts.v1",
+            "xlc_version": "2.0.0",
+            "target": "c",
+            "cflags": ["-O3", "-mavx2", "-mfma"],
+            "audit": {"shape": [4096, 4096]},
+            "summary": {
+                "total_functions": 2,
+                "exported_functions": 2,
+                "vectorized_loops": 3,
+                "scalar_loops": 0,
+            },
+            "functions": [
+                {
+                    "name": "saxpy",
+                    "exported": True,
+                    "capabilities": {
+                        "inferred_pure": True,
+                        "inferred_zero_alloc": True,
+                        "inferred_zero_io": True,
+                    },
+                    "allocates": [],
+                    "simd": {
+                        "vectorized_loops": 1,
+                        "scalar_loops": 0,
+                        "isas": ["avx512", "avx2", "neon"],
+                    },
+                },
+                {
+                    "name": "dot_f32",
+                    "exported": True,
+                    "capabilities": {
+                        "inferred_pure": True,
+                        "inferred_zero_alloc": True,
+                        "inferred_zero_io": True,
+                    },
+                    "allocates": [],
+                    "simd": {
+                        "vectorized_loops": 2,
+                        "scalar_loops": 0,
+                        "isas": ["avx512", "avx2"],
+                    },
+                },
+            ],
+            "certificate": {"domain": [-1.0, 1.0]},
+        },
+    )
+
+    # Flat leaf "vectorized_loops" MUST stay unambiguous (summary.vectorized_loops == 3),
+    # because list children populate dotted ONLY, never leaf!
+    claims_ok = {
+        "vectorized_loops": 3,
+        "functions.0.name": "saxpy",
+        "functions[0].name": "saxpy",
+        "functions[0].capabilities.inferred_pure": True,
+        "functions.0.allocates": [],
+        "functions[0].allocates": [],
+        "functions.0.simd.isas": ["avx512", "avx2", "neon"],
+        "functions[0].simd.isas[1]": "avx2",
+        "functions[1].simd.vectorized_loops": 2,
+        "audit.shape": [4096, 4096],
+        "audit.shape[0]": 4096,
+        "audit.shape.1": 4096,
+        "cflags": ["-O3", "-mavx2", "-mfma"],
+        "certificate.domain": [-1.0 + 5e-7, 1.0 - 5e-7],
+    }
+    res_ok = xeno_audit.ground_claims_against_receipts(claims_ok, [str(facts_receipt)], tol=1e-6)
+    assert res_ok["passed"] is True, res_ok
+    assert res_ok["grounded_count"] == len(claims_ok)
+    assert res_ok["ungrounded_claims"] == []
+    json.dumps(res_ok, allow_nan=False)
+
+    # List mismatches: wrong length, wrong element, numeric outside tol, wrong type
+    bad_list_claims = {
+        "functions.0.simd.isas": ["avx512", "avx2"],          # length mismatch
+        "functions[1].simd.isas": ["avx512", "neon"],         # string mismatch
+        "certificate.domain": [-1.0, 1.01],                   # numeric mismatch
+        "functions[0].allocates": ["malloc"],                 # length mismatch vs []
+        "audit.shape": 4096,                                  # scalar vs list
+        "vectorized_loops": [3],                              # list vs scalar
+    }
+    res_bad = xeno_audit.ground_claims_against_receipts(bad_list_claims, [str(facts_receipt)], tol=1e-6)
+    assert res_bad["passed"] is False
+    assert res_bad["grounded_count"] == 0
+    reasons = {e["key"]: e["reason"] for e in res_bad["ungrounded_claims"]}
+    assert reasons["functions.0.simd.isas"] == "list_length_mismatch"
+    assert reasons["functions[1].simd.isas"] == "string_mismatch"
+    assert reasons["certificate.domain"] == "numeric_mismatch"
+    assert reasons["functions[0].allocates"] == "list_length_mismatch"
+    assert reasons["audit.shape"] == "type_mismatch"
+    assert reasons["vectorized_loops"] == "type_mismatch"
+
+    # CLI end-to-end with bracket notation
+    claims_file = _write_json(tmp_path / "facts_claims.json", claims_ok)
+    proc = _run_cli("--ground-claims", str(claims_file), "--receipts", str(facts_receipt), "--tol", "1e-6")
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(proc.stdout)["passed"] is True
+
+
+def test_list_bool_vs_int_and_nan_hard_veto(tmp_path: pathlib.Path):
+    r = _make_signed_receipt(
+        tmp_path / "list_edge.json",
+        {
+            "bools": [True, False],
+            "ints": [1, 0],
+            "nums": [1.0, 2.0],
+            "nan_list": [float("nan")],
+            "inf_list": [float("inf")],
+        },
+    )
+    claims_bad = {
+        "bools": [1, 0],
+        "ints": [True, False],
+        "nums": [1.0, float("nan")],
+        "nan_list": [float("nan")],
+        "inf_list": [float("inf")],
+    }
+    res = xeno_audit.ground_claims_against_receipts(claims_bad, [str(r)])
+    assert res["passed"] is False
+    assert res["grounded_count"] == 0
+    reasons = {e["key"]: e["reason"] for e in res["ungrounded_claims"]}
+    assert reasons["bools"] == "type_mismatch"
+    assert reasons["ints"] == "type_mismatch"
+    assert reasons["nums"] == "non_finite_claim"
+    assert reasons["nan_list"] == "non_finite_claim"
+    assert reasons["inf_list"] == "non_finite_claim"
+    json.dumps(res, allow_nan=False)
+
+    # Finite claims against non-finite receipt lists must hard-veto
+    res_rec = xeno_audit.ground_claims_against_receipts({"nan_list": [0.0], "inf_list": [1e308]}, [str(r)])
+    assert res_rec["passed"] is False
+    rec_reasons = {e["key"]: e["reason"] for e in res_rec["ungrounded_claims"]}
+    assert rec_reasons["nan_list"] == "non_finite_receipt_value"
+    assert rec_reasons["inf_list"] == "non_finite_receipt_value"
+    json.dumps(res_rec, allow_nan=False)
+
+    # CLI exits 1 on [True] vs [1] and emits valid RFC 8259 JSON on [nan] receipt
+    cli_claims = _write_json(tmp_path / "cli_bad_list.json", {"bools": [1, 0], "nan_list": [0.0]})
+    proc = _run_cli("--ground-claims", str(cli_claims), "--receipts", str(r))
+    assert proc.returncode == 1
+    parsed = json.loads(proc.stdout)
+    assert parsed["passed"] is False
+    json.dumps(parsed, allow_nan=False)
+

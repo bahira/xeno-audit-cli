@@ -74,12 +74,29 @@ def _is_finite_numeric(value) -> bool:
         return True
     return math.isfinite(value)
 
+def _is_scalar(value) -> bool:
+    return value is None or isinstance(value, (bool, int, float, str))
+
+def _is_scalar_list(value) -> bool:
+    return isinstance(value, list) and all(_is_scalar(item) for item in value)
+
 def _json_safe(value):
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
     return value
 
 def _same_scalar(a, b) -> bool:
+    if isinstance(a, list) or isinstance(b, list):
+        return (
+            isinstance(a, list)
+            and isinstance(b, list)
+            and len(a) == len(b)
+            and all(_same_scalar(x, y) for x, y in zip(a, b))
+        )
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
     if isinstance(a, str) or isinstance(b, str):
@@ -107,18 +124,64 @@ def _record_value(store: dict, conflicts: set, key: str, value) -> None:
         conflicts.add(key)
         store.pop(key, None)
 
-def _flatten_receipt(obj: dict, dotted: dict, dotted_conflicts: set, leaf: dict, leaf_conflicts: set, prefix: str = "") -> None:
+def _flatten_list(items: list, dotted: dict, dotted_conflicts: set, leaf: dict, leaf_conflicts: set, prefix: str) -> None:
+    if _is_scalar_list(items):
+        _record_value(dotted, dotted_conflicts, prefix, items)
+    for idx, item in enumerate(items):
+        item_key = f"{prefix}.{idx}"
+        if isinstance(item, dict):
+            _flatten_receipt(item, dotted, dotted_conflicts, leaf, leaf_conflicts, item_key, in_list=True)
+        elif isinstance(item, list):
+            _flatten_list(item, dotted, dotted_conflicts, leaf, leaf_conflicts, item_key)
+        elif _is_scalar(item):
+            _record_value(dotted, dotted_conflicts, item_key, item)
+
+def _flatten_receipt(
+    obj: dict,
+    dotted: dict,
+    dotted_conflicts: set,
+    leaf: dict,
+    leaf_conflicts: set,
+    prefix: str = "",
+    in_list: bool = False,
+) -> None:
     for k, v in obj.items():
         key_str = str(k)
         full_key = f"{prefix}.{key_str}" if prefix else key_str
         if isinstance(v, dict):
-            _flatten_receipt(v, dotted, dotted_conflicts, leaf, leaf_conflicts, full_key)
-        elif v is None or isinstance(v, (bool, int, float, str)):
+            _flatten_receipt(v, dotted, dotted_conflicts, leaf, leaf_conflicts, full_key, in_list=in_list)
+        elif isinstance(v, list):
+            _flatten_list(v, dotted, dotted_conflicts, leaf, leaf_conflicts, full_key)
+        elif _is_scalar(v):
             _record_value(dotted, dotted_conflicts, full_key, v)
-            _record_value(leaf, leaf_conflicts, key_str, v)
+            if not in_list:
+                _record_value(leaf, leaf_conflicts, key_str, v)
 
 def _match_claim(claimed, observed, tol: float) -> tuple[bool, str, float | None]:
-    if not (claimed is None or isinstance(claimed, (bool, int, float, str))):
+    if isinstance(claimed, list):
+        if not all(_is_scalar(c) for c in claimed):
+            return False, "unsupported_claim_type", None
+        for c in claimed:
+            if _is_numeric(c) and not _is_finite_numeric(c):
+                return False, "non_finite_claim", None
+        if not isinstance(observed, list):
+            return False, "type_mismatch", None
+        if not all(_is_scalar(o) for o in observed):
+            return False, "unsupported_receipt_type", None
+        for o in observed:
+            if _is_numeric(o) and not _is_finite_numeric(o):
+                return False, "non_finite_receipt_value", None
+        if len(claimed) != len(observed):
+            return False, "list_length_mismatch", None
+        max_diff: float | None = None
+        for c_item, o_item in zip(claimed, observed):
+            ok, reason, diff = _match_claim(c_item, o_item, tol)
+            if not ok:
+                return False, reason, diff
+            if diff is not None:
+                max_diff = diff if max_diff is None else max(max_diff, diff)
+        return True, "", max_diff
+    if not _is_scalar(claimed):
         return False, "unsupported_claim_type", None
     if isinstance(claimed, bool):
         if isinstance(observed, bool) and claimed is observed:
@@ -205,9 +268,15 @@ def ground_claims_against_receipts(claims: dict, receipt_paths: list[str], *, to
     grounded_count = 0
 
     for key, claimed_val in claims.items():
+        norm_key = re.sub(r"\[(\d+)\]", r".\1", key)
         if key in dotted:
             observed_val = dotted[key]
         elif key in dotted_conflicts:
+            ungrounded_claims.append({"key": key, "claimed": _json_safe(claimed_val), "reason": "ambiguous_key"})
+            continue
+        elif norm_key != key and norm_key in dotted:
+            observed_val = dotted[norm_key]
+        elif norm_key != key and norm_key in dotted_conflicts:
             ungrounded_claims.append({"key": key, "claimed": _json_safe(claimed_val), "reason": "ambiguous_key"})
             continue
         elif key in leaf:
@@ -250,10 +319,22 @@ def summarize_bridge(json_path: str) -> dict:
     p = pathlib.Path(json_path)
     if not p.exists():
         return {"error": f"File not found: {json_path}"}
-    data = json.loads(p.read_text(encoding="utf-8"))
-    jobs = data if isinstance(data, list) else data.get("jobs", [])
+    if not p.is_file():
+        return {"error": f"Not a file: {json_path}"}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {"error": f"Invalid JSON: {exc}"}
+    if isinstance(data, list):
+        jobs = data
+    elif isinstance(data, dict) and isinstance(data.get("jobs", []), list):
+        jobs = data.get("jobs", [])
+    else:
+        return {"error": "Bridge JSON must be a list or an object with a 'jobs' list"}
     counts = {}
     for j in jobs:
+        if not isinstance(j, dict):
+            return {"error": "Bridge job entries must be JSON objects"}
         st = str(j.get("Status", j.get("status", "UNKNOWN"))).upper()
         counts[st] = counts.get(st, 0) + 1
     return {"tool": "xeno-audit-cli", "version": VERSION, "total_jobs": len(jobs), "status_counts": counts}
@@ -449,15 +530,16 @@ def main():
                 "verified_receipts": [],
                 "error": str(exc),
             }
-        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
+        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2, allow_nan=False))
         sys.exit(0 if rep["passed"] else 1)
     if a.verify_receipt:
-        print(json.dumps(verify_receipt(a.verify_receipt), indent=2))
-        return
+        res = verify_receipt(a.verify_receipt)
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res.get("valid") else 1)
     if a.bridge_json:
         rep = summarize_bridge(a.bridge_json)
         print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
-        return
+        sys.exit(1 if "error" in rep else 0)
     report = {"tool": "xeno-audit-cli", "version": VERSION, "audit": audit_tensor(a.rows, a.cols, a.sparsity), "bench": run_bench(a.bench_iters)}
     if a.budget:
         report["information_budget"] = compute_info_budget(1.0, a.alpha_quant, a.alpha_prune, a.alpha_hw, a.eta_kernel)
