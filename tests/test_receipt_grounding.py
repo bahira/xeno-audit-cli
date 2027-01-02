@@ -175,6 +175,12 @@ def test_multiple_fabricated_and_mismatched_claims_all_collected(tmp_path: pathl
 
 
 def test_bool_vs_int_and_non_finite_rejection(tmp_path: pathlib.Path):
+    # canonical_sha256 / sign_receipt must reject NaN/Inf via allow_nan=False
+    with pytest.raises(ValueError):
+        xeno_audit.sign_receipt({"nan_val": float("nan")})
+    with pytest.raises(ValueError):
+        xeno_audit.sign_receipt({"inf_val": float("inf")})
+
     r1 = _make_signed_receipt(
         tmp_path / "r1.json",
         {
@@ -183,8 +189,6 @@ def test_bool_vs_int_and_non_finite_rejection(tmp_path: pathlib.Path):
             "int_one": 1,
             "int_zero": 0,
             "valid_num": 2.5,
-            "nan_val": float("nan"),
-            "inf_val": float("inf"),
         },
     )
     claims = {
@@ -193,8 +197,7 @@ def test_bool_vs_int_and_non_finite_rejection(tmp_path: pathlib.Path):
         "int_one": True,
         "int_zero": False,
         "valid_num": float("nan"),
-        "nan_val": float("nan"),
-        "inf_val": float("inf"),
+        "missing_inf": float("inf"),
     }
     res = xeno_audit.ground_claims_against_receipts(claims, [str(r1)])
     assert res["passed"] is False
@@ -206,19 +209,27 @@ def test_bool_vs_int_and_non_finite_rejection(tmp_path: pathlib.Path):
     assert reasons["int_one"] == "type_mismatch"
     assert reasons["int_zero"] == "type_mismatch"
     assert reasons["valid_num"] == "non_finite_claim"
-    assert reasons["nan_val"] == "non_finite_claim"
-    assert reasons["inf_val"] == "non_finite_claim"
+    assert reasons["missing_inf"] == "missing_key"
 
-    # Also verify non-finite receipt value rejects finite claim
-    res_rec = xeno_audit.ground_claims_against_receipts({"nan_val": 0.0, "inf_val": 1e308}, [str(r1)])
-    assert res_rec["passed"] is False
-    rec_reasons = {e["key"]: e["reason"] for e in res_rec["ungrounded_claims"]}
-    assert rec_reasons["nan_val"] == "non_finite_receipt_value"
-    assert rec_reasons["inf_val"] == "non_finite_receipt_value"
+    # Receipt JSON files with bare NaN / Infinity / -Infinity must be rejected on parse
+    for name, raw in (
+        ("nan.json", '{"nan_val":NaN,"receipt_sha256":"' + "0" * 64 + '"}'),
+        ("inf.json", '{"inf_val":Infinity,"receipt_sha256":"' + "0" * 64 + '"}'),
+        ("ninf.json", '{"inf_val":-Infinity,"receipt_sha256":"' + "0" * 64 + '"}'),
+    ):
+        bad_rec = tmp_path / name
+        bad_rec.write_text(raw, encoding="utf-8")
+        vr = xeno_audit.verify_receipt(str(bad_rec))
+        assert vr["valid"] is False
+        assert "Non-finite" in vr["error"]
+        res_rec = xeno_audit.ground_claims_against_receipts({"valid_num": 2.5}, [str(bad_rec)])
+        assert res_rec["passed"] is False
+        assert res_rec["verified_receipts"] == []
+        assert len(res_rec["tampered_receipts"]) == 1
+        json.dumps(res_rec, allow_nan=False)
 
     # Output must remain valid RFC 8259 JSON (no bare NaN/Infinity tokens)
     json.dumps(res, allow_nan=False)
-    json.dumps(res_rec, allow_nan=False)
 
     # Invalid tolerances rejected
     for bad_tol in (-1e-3, float("nan"), float("inf"), True):
@@ -454,16 +465,12 @@ def test_list_bool_vs_int_and_nan_hard_veto(tmp_path: pathlib.Path):
             "bools": [True, False],
             "ints": [1, 0],
             "nums": [1.0, 2.0],
-            "nan_list": [float("nan")],
-            "inf_list": [float("inf")],
         },
     )
     claims_bad = {
         "bools": [1, 0],
         "ints": [True, False],
         "nums": [1.0, float("nan")],
-        "nan_list": [float("nan")],
-        "inf_list": [float("inf")],
     }
     res = xeno_audit.ground_claims_against_receipts(claims_bad, [str(r)])
     assert res["passed"] is False
@@ -472,23 +479,183 @@ def test_list_bool_vs_int_and_nan_hard_veto(tmp_path: pathlib.Path):
     assert reasons["bools"] == "type_mismatch"
     assert reasons["ints"] == "type_mismatch"
     assert reasons["nums"] == "non_finite_claim"
-    assert reasons["nan_list"] == "non_finite_claim"
-    assert reasons["inf_list"] == "non_finite_claim"
     json.dumps(res, allow_nan=False)
 
-    # Finite claims against non-finite receipt lists must hard-veto
-    res_rec = xeno_audit.ground_claims_against_receipts({"nan_list": [0.0], "inf_list": [1e308]}, [str(r)])
+    # Receipt JSON containing [NaN] or [Infinity] must be rejected on parse
+    nan_list_rec = tmp_path / "nan_list.json"
+    nan_list_rec.write_text('{"nan_list":[NaN],"receipt_sha256":"' + "0" * 64 + '"}', encoding="utf-8")
+    res_rec = xeno_audit.ground_claims_against_receipts({"nan_list": [0.0]}, [str(nan_list_rec)])
     assert res_rec["passed"] is False
-    rec_reasons = {e["key"]: e["reason"] for e in res_rec["ungrounded_claims"]}
-    assert rec_reasons["nan_list"] == "non_finite_receipt_value"
-    assert rec_reasons["inf_list"] == "non_finite_receipt_value"
+    assert len(res_rec["tampered_receipts"]) == 1
+    assert "Non-finite" in res_rec["tampered_receipts"][0]["reason"]
     json.dumps(res_rec, allow_nan=False)
 
-    # CLI exits 1 on [True] vs [1] and emits valid RFC 8259 JSON on [nan] receipt
-    cli_claims = _write_json(tmp_path / "cli_bad_list.json", {"bools": [1, 0], "nan_list": [0.0]})
+    # CLI exits 1 on [True] vs [1] and on NaN in claims.json
+    cli_claims = _write_json(tmp_path / "cli_bad_list.json", {"bools": [1, 0]})
     proc = _run_cli("--ground-claims", str(cli_claims), "--receipts", str(r))
     assert proc.returncode == 1
     parsed = json.loads(proc.stdout)
     assert parsed["passed"] is False
     json.dumps(parsed, allow_nan=False)
+
+    cli_nan_claims = tmp_path / "cli_nan_claims.json"
+    cli_nan_claims.write_text('{"nums":[1.0, NaN]}', encoding="utf-8")
+    proc_nan = _run_cli("--ground-claims", str(cli_nan_claims), "--receipts", str(r))
+    assert proc_nan.returncode == 1
+    assert json.loads(proc_nan.stdout)["passed"] is False
+
+
+def test_empty_claims_hard_veto_and_single_read_toctou(tmp_path: pathlib.Path, monkeypatch):
+    r = _make_signed_receipt(tmp_path / "r.json", {"score": 1.0})
+    empty_claims = _write_json(tmp_path / "empty.json", {})
+
+    # API hard veto
+    res = xeno_audit.ground_claims_against_receipts({}, [str(r)])
+    assert res["passed"] is False
+    assert res["total_claims"] == 0
+    assert any(e["reason"] == "empty_claims" for e in res["ungrounded_claims"])
+
+    # CLI exit 1 on empty claims
+    proc = _run_cli("--ground-claims", str(empty_claims), "--receipts", str(r))
+    assert proc.returncode == 1
+    out = json.loads(proc.stdout)
+    assert out["passed"] is False
+    assert any(e["reason"] == "empty_claims" for e in out["ungrounded_claims"])
+
+    # Single disk open/read per receipt (TOCTOU-free)
+    opens = []
+    real_open = pathlib.Path.open
+
+    def counting_open(self, *args, **kwargs):
+        if self == r:
+            opens.append(str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", counting_open)
+    res_ok = xeno_audit.ground_claims_against_receipts({"score": 1.0}, [str(r)])
+    assert res_ok["passed"] is True
+    assert len(opens) == 1, f"expected 1 read of receipt, got {len(opens)}"
+
+
+def test_ed25519_rfc8032_and_receipt_cli(tmp_path: pathlib.Path):
+    # RFC 8032 Section 7.1 Test Vector 1 (empty message) & Test Vector 2 (1 byte 0x72)
+    seed1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    pub1 = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    sig1 = bytes.fromhex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    )
+    assert xeno_audit.ed25519_public_key_from_seed(seed1) == pub1
+    assert xeno_audit.ed25519_sign(seed1, b"") == sig1
+    assert xeno_audit.ed25519_verify(pub1, b"", sig1) is True
+    assert xeno_audit.ed25519_verify(pub1, b"x", sig1) is False
+
+    seed2 = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    pub2 = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    sig2 = bytes.fromhex(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    )
+    assert xeno_audit.ed25519_public_key_from_seed(seed2) == pub2
+    assert xeno_audit.ed25519_sign(seed2, b"\x72") == sig2
+    assert xeno_audit.ed25519_verify(pub2, b"\x72", sig2) is True
+
+    # CLI --sign-ed25519 and --verify-ed25519 / --require-ed25519 / --pubkey pub.hex
+    seed_file = tmp_path / "seed.hex"
+    seed_file.write_text(seed1.hex() + "\n", encoding="utf-8")
+    pub_file = tmp_path / "pub.hex"
+    pub_file.write_text(pub1.hex() + "\n", encoding="utf-8")
+
+    proc_sign = _run_cli("--budget", "--sign-ed25519", str(seed_file))
+    assert proc_sign.returncode == 0, proc_sign.stderr
+    signed_rec = tmp_path / "signed_ed.json"
+    signed_rec.write_text(proc_sign.stdout, encoding="utf-8")
+    signed_obj = json.loads(proc_sign.stdout)
+    assert signed_obj["signature"]["alg"] == "ed25519"
+    assert signed_obj["signature"]["public_key_hex"] == pub1.hex()
+
+    # Pass with --verify-ed25519 and --pubkey file
+    p_ver = _run_cli("--verify-ed25519", str(signed_rec), "--pubkey", str(pub_file))
+    assert p_ver.returncode == 0, p_ver.stdout
+    assert json.loads(p_ver.stdout)["signature_valid"] is True
+
+    # Pass with --ground-claims --require-ed25519 --pubkey pub.hex
+    claims_file = _write_json(tmp_path / "claims_ed.json", {"dpi_exact_weights": True})
+    p_gc = _run_cli("--ground-claims", str(claims_file), "--receipts", str(signed_rec), "--require-ed25519", "--pubkey", str(pub_file))
+    assert p_gc.returncode == 0, p_gc.stdout
+
+    # Fail with wrong pubkey
+    p_wrong_pub = _run_cli("--verify-receipt", str(signed_rec), "--pubkey", pub2.hex())
+    assert p_wrong_pub.returncode == 1
+    assert json.loads(p_wrong_pub.stdout)["error"] == "ed25519_pubkey_mismatch"
+
+    # Fail on 1-bit signature flip (receipt_sha256 unchanged!)
+    flipped = dict(signed_obj)
+    flipped_sig = dict(signed_obj["signature"])
+    shex = flipped_sig["signature_hex"]
+    flipped_sig["signature_hex"] = shex[:-1] + format(int(shex[-1], 16) ^ 1, "x")
+    flipped["signature"] = flipped_sig
+    flipped_path = _write_json(tmp_path / "flipped_ed.json", flipped)
+    p_flip = _run_cli("--verify-receipt", str(flipped_path))
+    assert p_flip.returncode == 1
+    assert json.loads(p_flip.stdout)["error"] == "ed25519_signature_invalid"
+
+    # Fail --require-ed25519 on SHA-256-only receipt
+    sha_only = _make_signed_receipt(tmp_path / "sha_only.json", {"dpi_exact_weights": True})
+    p_nosig = _run_cli("--ground-claims", str(claims_file), "--receipts", str(sha_only), "--require-ed25519")
+    assert p_nosig.returncode == 1
+    assert json.loads(p_nosig.stdout)["tampered_receipts"][0]["reason"] == "missing_ed25519_signature"
+
+    # Parity with Vaektor flat format (vaektor.se3.receipt.v1)
+    unsigned_v = {"schema": "vaektor.se3.receipt.v1", "ok": True}
+    d_hex = xeno_audit.canonical_sha256(unsigned_v)
+    v_sig = xeno_audit.ed25519_sign(seed1, bytes.fromhex(d_hex))
+    vaektor_rec = _write_json(
+        tmp_path / "vaektor.json",
+        {
+            **unsigned_v,
+            "receipt_sha256": d_hex,
+            "signature_alg": "ed25519",
+            "public_key_hex": pub1.hex(),
+            "signature_hex": v_sig.hex(),
+        },
+    )
+    p_vk = _run_cli("--verify-ed25519", str(vaektor_rec), "--pubkey", pub1.hex())
+    assert p_vk.returncode == 0, p_vk.stdout
+    assert json.loads(p_vk.stdout)["signature_valid"] is True
+
+
+def test_action_yml_passes_metacharacters_literally(tmp_path: pathlib.Path):
+    import os
+    action_path = REPO_ROOT / "action.yml"
+    assert action_path.is_file()
+    raw = action_path.read_text(encoding="utf-8")
+    assert "${{ inputs." not in raw.split("run: |", 1)[1], "inputs must be passed via env, not interpolated in run"
+
+    # Extract Python block from action.yml and run with a path containing spaces & "; echo INJECTED"
+    marker = tmp_path / "injected.txt"
+    weird = tmp_path / f"rec with space; touch {marker.name}.json"
+    _make_signed_receipt(weird, {"score": 7})
+    claims = _write_json(tmp_path / "claims.json", {"score": 7})
+    py_block = raw.split("python3 - <<'PY'\n", 1)[1].split("\n        PY", 1)[0]
+    py_code = "\n".join(line[8:] if line.startswith("        ") else line for line in py_block.splitlines())
+    env = dict(os.environ)
+    env.update({
+        "XENO_ACTION_PATH": str(REPO_ROOT),
+        "XENO_CLAIMS_JSON": str(claims),
+        "XENO_RECEIPTS": str(weird),
+        "XENO_TOL": "1e-6",
+        "XENO_REQUIRE_ED25519": "false",
+        "XENO_PUBKEY": "",
+    })
+    proc = subprocess.run([sys.executable, "-c", py_code], env=env, cwd=str(tmp_path), capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not marker.exists()
+    assert json.loads(proc.stdout)["passed"] is True
+
+    # Also test nonexistent shell-injection payload never executes
+    env["XENO_RECEIPTS"] = f"missing.json; touch {marker}"
+    proc2 = subprocess.run([sys.executable, "-c", py_code], env=env, cwd=str(tmp_path), capture_output=True, text=True)
+    assert proc2.returncode == 1
+    assert not marker.exists()
 

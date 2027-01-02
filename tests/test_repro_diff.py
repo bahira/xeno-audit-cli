@@ -58,6 +58,12 @@ def test_repro_diff_tolerance_pass_fail_and_nonfinite(tmp_path: Path):
     proc_ok = _run_cli("--repro-diff", str(ref), str(cur), "--tol", "1e-12")
     assert proc_ok.returncode == 0
     assert json.loads(proc_ok.stdout)["tolerated_lines"] == 1
+    # Regression (M013): --tol=1e-6 (equals syntax) must NOT be crushed to atol=0.0
+    proc_eq = _run_cli("--repro-diff", str(ref), str(cur), "--tol=1e-6")
+    assert proc_eq.returncode == 0
+    d_eq = json.loads(proc_eq.stdout)
+    assert d_eq["atol"] == 1e-6
+    assert d_eq["tolerated_lines"] == 1
     # Within --rtol 0.05 -> PASS
     assert _run_cli("--repro-diff", str(ref), str(cur), "--rtol", "0.05").returncode == 0
     # Non-finite values must NEVER match under tolerance

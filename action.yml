@@ -1,0 +1,66 @@
+name: "XENO Audit CLI (Ground Claims)"
+description: "Offline receipt-grounding hard-veto verifier with optional RFC 8032 Ed25519 signature verification."
+inputs:
+  claims_json:
+    description: "Path to claims JSON file"
+    required: true
+  receipts:
+    description: "Receipt JSON file path, or newline-separated list of paths (literal paths with spaces/metacharacters supported)"
+    required: true
+  tol:
+    description: "Absolute numeric tolerance"
+    required: false
+    default: "1e-6"
+  require_ed25519:
+    description: "Require valid RFC 8032 Ed25519 signatures ('true' or 'false')"
+    required: false
+    default: "false"
+  pubkey:
+    description: "Expected Ed25519 public key (64-char hex or path to hex file)"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Run xeno-audit-cli --ground-claims
+      shell: bash
+      env:
+        XENO_ACTION_PATH: ${{ github.action_path }}
+        XENO_CLAIMS_JSON: ${{ inputs.claims_json }}
+        XENO_RECEIPTS: ${{ inputs.receipts }}
+        XENO_TOL: ${{ inputs.tol }}
+        XENO_REQUIRE_ED25519: ${{ inputs.require_ed25519 }}
+        XENO_PUBKEY: ${{ inputs.pubkey }}
+      run: |
+        python3 - <<'PY'
+        import os, pathlib, shlex, subprocess, sys
+        cli = str(pathlib.Path(os.environ["XENO_ACTION_PATH"]) / "xeno_audit.py")
+        raw_receipts = os.environ["XENO_RECEIPTS"].strip()
+        if not raw_receipts:
+            print("receipts input is required", file=sys.stderr)
+            sys.exit(1)
+        if "\n" in raw_receipts:
+            receipts = [line.strip() for line in raw_receipts.splitlines() if line.strip()]
+        elif pathlib.Path(raw_receipts).exists():
+            receipts = [raw_receipts]
+        else:
+            try:
+                receipts = shlex.split(raw_receipts)
+            except ValueError:
+                receipts = [raw_receipts]
+        cmd = [
+            sys.executable, cli,
+            "--ground-claims", os.environ["XENO_CLAIMS_JSON"],
+            "--receipts", *receipts,
+            "--tol", os.environ["XENO_TOL"],
+        ]
+        if os.environ.get("XENO_REQUIRE_ED25519", "").lower() in ("1", "true", "yes"):
+            cmd.append("--require-ed25519")
+        pubkey = os.environ.get("XENO_PUBKEY", "").strip()
+        if pubkey:
+            cmd.extend(["--pubkey", pubkey])
+        sys.exit(subprocess.run(cmd, check=False).returncode)
+        PY

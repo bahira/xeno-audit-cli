@@ -22,6 +22,10 @@ jobs:
           python3 xeno_audit.py --budget --sign > audit_receipt.json
           cat audit_receipt.json
           python3 xeno_audit.py --verify-receipt audit_receipt.json
+      - name: Install package and verify xeno-audit entrypoint
+        run: |
+          python3 -m pip install --no-deps .
+          xeno-audit --verify-receipt audit_receipt.json
       - name: Run Information Budget & Receipt Unit Tests
         run: |
           python3 tests/test_audit_budget.py

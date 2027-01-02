@@ -1,10 +1,163 @@
 #!/usr/bin/env python3
-import argparse, hashlib, json, math, pathlib, re, sys, time
+import argparse, hashlib, hmac, json, math, os, pathlib, re, stat, sys, time
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
+
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+# Pure-stdlib RFC 8032 Ed25519 (zero dependencies; matches xeno-lang/xlc_core/ed25519.py).
+_ED_Q = 2**255 - 19
+_ED_L = 2**252 + 27742317777372353535851937790883648493
+
+def _ed_inv(x: int) -> int:
+    return pow(x, _ED_Q - 2, _ED_Q)
+
+_ED_D = (-121665 * _ed_inv(121666)) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * _ed_inv(_ED_D * y * y + 1) % _ED_Q
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if x % 2 != 0:
+        x = _ED_Q - x
+    return x
+
+_ED_BY = (4 * _ed_inv(5)) % _ED_Q
+_ED_BX = _ed_xrecover(_ED_BY)
+_ED_BASE = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_Q)
+_ED_NEUTRAL = (0, 1, 1, 0)
+
+def _ed_add(p: tuple[int, int, int, int], q: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = ((y1 - x1) * (y2 - x2)) % _ED_Q
+    b = ((y1 + x1) * (y2 + x2)) % _ED_Q
+    c = (t1 * 2 * _ED_D * t2) % _ED_Q
+    d = (z1 * 2 * z2) % _ED_Q
+    e = (b - a) % _ED_Q
+    f = (d - c) % _ED_Q
+    g = (d + c) % _ED_Q
+    h = (b + a) % _ED_Q
+    return ((e * f) % _ED_Q, (g * h) % _ED_Q, (f * g) % _ED_Q, (e * h) % _ED_Q)
+
+def _ed_scalarmult(p: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    res = _ED_NEUTRAL
+    cur = p
+    k = e
+    while k > 0:
+        if k & 1:
+            res = _ed_add(res, cur)
+        cur = _ed_add(cur, cur)
+        k >>= 1
+    return res
+
+def _ed_encode_point(p: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = p
+    zi = _ed_inv(z)
+    xp = (x * zi) % _ED_Q
+    yp = (y * zi) % _ED_Q
+    return (yp | ((xp & 1) << 255)).to_bytes(32, "little")
+
+def _ed_decode_point(s: bytes) -> tuple[int, int, int, int] | None:
+    if len(s) != 32:
+        return None
+    val = int.from_bytes(s, "little")
+    y = val & ((1 << 255) - 1)
+    if y >= _ED_Q:
+        return None
+    x_sign = (val >> 255) & 1
+    x2 = ((y * y - 1) * _ed_inv(_ED_D * y * y + 1)) % _ED_Q
+    if x2 == 0:
+        return None if x_sign else (0, y, 1, 0)
+    x = pow(x2, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - x2) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if (x * x - x2) % _ED_Q != 0:
+        return None
+    if (x & 1) != x_sign:
+        x = _ED_Q - x
+    return (x, y, 1, (x * y) % _ED_Q)
+
+def _ed_clamp_scalar(digest_low32: bytes) -> int:
+    a = bytearray(digest_low32)
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    return int.from_bytes(a, "little")
+
+def ed25519_public_key_from_seed(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError(f"Ed25519 seed must be 32 bytes, got {len(seed)}")
+    h = hashlib.sha512(seed).digest()
+    return _ed_encode_point(_ed_scalarmult(_ED_BASE, _ed_clamp_scalar(h[:32])))
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError(f"Ed25519 seed must be 32 bytes, got {len(seed)}")
+    h = hashlib.sha512(seed).digest()
+    a = _ed_clamp_scalar(h[:32])
+    pub = _ed_encode_point(_ed_scalarmult(_ED_BASE, a))
+    r = int.from_bytes(hashlib.sha512(h[32:] + message).digest(), "little") % _ED_L
+    r_bytes = _ed_encode_point(_ed_scalarmult(_ED_BASE, r))
+    k = int.from_bytes(hashlib.sha512(r_bytes + pub + message).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_bytes + s.to_bytes(32, "little")
+
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    a_pt = _ed_decode_point(public_key)
+    r_bytes = signature[:32]
+    r_pt = _ed_decode_point(r_bytes)
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _ED_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(r_bytes + public_key + message).digest(), "little") % _ED_L
+    lhs = _ed_scalarmult(_ED_BASE, s)
+    rhs = _ed_add(r_pt, _ed_scalarmult(a_pt, k))
+    return _ed_encode_point(lhs) == _ed_encode_point(rhs)
+
+def _is_hex_string(val, expected_len: int) -> bool:
+    return isinstance(val, str) and len(val) == expected_len and all(ch in _HEX_CHARS for ch in val)
+
+def _load_hex_arg(value: str, expected_len: int, label: str) -> str:
+    if _is_hex_string(value, expected_len):
+        return value.lower()
+    p = pathlib.Path(value)
+    if p.is_file():
+        text = p.read_text(encoding="utf-8").strip()
+        if _is_hex_string(text, expected_len):
+            return text.lower()
+        raise ValueError(f"{label} file must contain exactly {expected_len} hex chars: {value}")
+    raise ValueError(f"{label} must be a {expected_len}-char hex string or a file containing one")
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+def _loads_strict_json(raw_text: str):
+    return json.loads(raw_text, parse_constant=_reject_json_constant)
+
+def _read_regular_text(path: str) -> tuple[str | None, str | None]:
+    p = pathlib.Path(path)
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None, f"Not a file: {path}"
+            return fh.read(), None
+    except FileNotFoundError:
+        return None, f"File not found: {path}"
+    except IsADirectoryError:
+        return None, f"Not a file: {path}"
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"Invalid file: {exc}"
 
 def canonical_sha256(payload: dict) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 def audit_tensor(rows: int, cols: int, sparsity: float = 0.0) -> dict:
@@ -41,28 +194,141 @@ def compute_info_budget(info_ref: float, alpha_quant: float, alpha_prune: float,
     }
 
 def sign_receipt(report: dict) -> dict:
-    body = {k: v for k, v in report.items() if k != "receipt_sha256"}
+    body = {k: v for k, v in report.items() if k not in ("receipt_sha256", "signature")}
     out = dict(body)
     out["receipt_sha256"] = canonical_sha256(body)
     return out
 
-def verify_receipt(json_path: str) -> dict:
-    p = pathlib.Path(json_path)
-    if not p.exists():
-        return {"valid": False, "error": f"File not found: {json_path}"}
-    if not p.is_file():
-        return {"valid": False, "error": f"Not a file: {json_path}"}
+def sign_receipt_ed25519(report: dict, seed_hex_or_path: str) -> dict:
+    seed_hex = _load_hex_arg(seed_hex_or_path, 64, "Ed25519 seed")
+    seed = bytes.fromhex(seed_hex)
+    body = {k: v for k, v in report.items() if k not in ("receipt_sha256", "signature")}
+    digest_hex = canonical_sha256(body)
+    pub = ed25519_public_key_from_seed(seed)
+    sig = ed25519_sign(seed, bytes.fromhex(digest_hex))
+    out = dict(body)
+    out["receipt_sha256"] = digest_hex
+    out["signature"] = {
+        "alg": "ed25519",
+        "public_key_hex": pub.hex(),
+        "signature_hex": sig.hex(),
+    }
+    return out
+
+def _verify_ed25519_receipt(
+    data: dict,
+    computed_hex: str,
+    *,
+    pubkey_hex: str | None = None,
+    require_ed25519: bool = False,
+) -> tuple[bool | None, str | None, str | None]:
+    has_nested = "signature" in data
+    has_flat = any(k in data for k in ("signature_alg", "public_key_hex", "signature_hex"))
+    if has_nested and has_flat:
+        return False, "ed25519_ambiguous_signature_format", None
+    if not has_nested and not has_flat:
+        if require_ed25519 or pubkey_hex is not None:
+            return False, "missing_ed25519_signature", None
+        return None, None, None
+    if has_nested:
+        sig_obj = data["signature"]
+        if not isinstance(sig_obj, dict):
+            return False, "ed25519_invalid_signature_block", None
+        if sig_obj.get("alg") != "ed25519":
+            return False, "ed25519_unsupported_alg", None
+        pub_h = sig_obj.get("public_key_hex")
+        sig_h = sig_obj.get("signature_hex")
+    else:
+        alg = data.get("signature_alg")
+        if alg is not None and alg != "ed25519":
+            return False, "ed25519_unsupported_alg", None
+        pub_h = data.get("public_key_hex")
+        sig_h = data.get("signature_hex")
+    if not _is_hex_string(pub_h, 64):
+        return False, "ed25519_invalid_pubkey", None
+    if not _is_hex_string(sig_h, 128):
+        return False, "ed25519_invalid_signature_hex", None
+    if pubkey_hex is not None:
+        if not _is_hex_string(pubkey_hex, 64):
+            return False, "ed25519_invalid_expected_pubkey", None
+        if not hmac.compare_digest(pub_h.lower(), pubkey_hex.lower()):
+            return False, "ed25519_pubkey_mismatch", pub_h.lower()
+    if not ed25519_verify(bytes.fromhex(pub_h), bytes.fromhex(computed_hex), bytes.fromhex(sig_h)):
+        return False, "ed25519_signature_invalid", pub_h.lower()
+    return True, None, pub_h.lower()
+
+def _read_and_verify_receipt(
+    json_path: str,
+    *,
+    pubkey_hex: str | None = None,
+    require_ed25519: bool = False,
+) -> tuple[dict, dict | None]:
+    raw_text, read_err = _read_regular_text(json_path)
+    if read_err is not None or raw_text is None:
+        return {"valid": False, "error": read_err or f"Unreadable file: {json_path}"}, None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"valid": False, "error": f"Invalid JSON: {exc}"}
+        data = _loads_strict_json(raw_text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return {"valid": False, "error": f"Invalid JSON: {exc}"}, None
     if not isinstance(data, dict):
-        return {"valid": False, "error": "Receipt JSON root must be an object"}
-    claimed = data.get("receipt_sha256", "")
-    body = {k: v for k, v in data.items() if k != "receipt_sha256"}
-    computed = canonical_sha256(body)
-    valid = isinstance(claimed, str) and bool(claimed) and claimed == computed
-    return {"valid": valid, "claimed_sha256": claimed, "computed_sha256": computed}
+        return {"valid": False, "error": "Receipt JSON root must be an object"}, None
+    digest_key = "receipt_sha256"
+    if digest_key not in data and "decision_sha256" in data:
+        digest_key = "decision_sha256"
+    has_flat = any(k in data for k in ("signature_alg", "public_key_hex", "signature_hex"))
+    if "signature" in data and has_flat:
+        return {"valid": False, "error": "ed25519_ambiguous_signature_format"}, None
+    if has_flat and "signature" not in data:
+        excluded = (digest_key, "signature_alg", "public_key_hex", "signature_hex")
+    else:
+        excluded = (digest_key, "signature")
+    body = {k: v for k, v in data.items() if k not in excluded}
+    try:
+        computed = canonical_sha256(body)
+    except (TypeError, ValueError) as exc:
+        return {"valid": False, "error": f"Invalid receipt payload: {exc}"}, None
+    claimed = data.get(digest_key, "")
+    digest_valid = (
+        isinstance(claimed, str)
+        and _is_hex_string(claimed, 64)
+        and hmac.compare_digest(claimed.lower(), computed)
+    )
+    res: dict = {
+        "valid": digest_valid,
+        "claimed_sha256": claimed,
+        "computed_sha256": computed,
+    }
+    if digest_key != "receipt_sha256":
+        res["digest_key"] = digest_key
+    if not digest_valid:
+        return res, None
+    sig_ok, sig_err, sig_pub = _verify_ed25519_receipt(
+        data,
+        computed,
+        pubkey_hex=pubkey_hex,
+        require_ed25519=require_ed25519,
+    )
+    res["signature_valid"] = sig_ok
+    if sig_pub is not None:
+        res["public_key_hex"] = sig_pub
+    if sig_ok is False:
+        res["valid"] = False
+        res["error"] = sig_err or "ed25519_signature_invalid"
+        return res, None
+    return res, data
+
+def verify_receipt(
+    json_path: str,
+    *,
+    pubkey_hex: str | None = None,
+    require_ed25519: bool = False,
+) -> dict:
+    res, _ = _read_and_verify_receipt(
+        json_path,
+        pubkey_hex=pubkey_hex,
+        require_ed25519=require_ed25519,
+    )
+    return res
 
 def _is_numeric(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -225,7 +491,14 @@ def _match_claim(claimed, observed, tol: float) -> tuple[bool, str, float | None
         return False, "numeric_mismatch", diff
     return False, "unsupported_claim_type", None
 
-def ground_claims_against_receipts(claims: dict, receipt_paths: list[str], *, tol: float = 1e-6) -> dict:
+def ground_claims_against_receipts(
+    claims: dict,
+    receipt_paths: list[str],
+    *,
+    tol: float = 1e-6,
+    pubkey_hex: str | None = None,
+    require_ed25519: bool = False,
+) -> dict:
     if not isinstance(claims, dict):
         raise TypeError("claims must be a dict")
     if isinstance(tol, bool) or not isinstance(tol, (int, float)) or not math.isfinite(tol) or tol < 0:
@@ -239,8 +512,12 @@ def ground_claims_against_receipts(claims: dict, receipt_paths: list[str], *, to
     leaf_conflicts: set = set()
 
     for rp in receipt_paths:
-        vr = verify_receipt(rp)
-        if not vr.get("valid"):
+        vr, data = _read_and_verify_receipt(
+            rp,
+            pubkey_hex=pubkey_hex,
+            require_ed25519=require_ed25519,
+        )
+        if not vr.get("valid") or data is None:
             if "error" in vr:
                 reason = vr["error"]
             elif not isinstance(vr.get("claimed_sha256"), str) or not vr.get("claimed_sha256"):
@@ -249,23 +526,14 @@ def ground_claims_against_receipts(claims: dict, receipt_paths: list[str], *, to
                 reason = "sha256_mismatch"
             tampered_receipts.append({"path": rp, "reason": reason})
             continue
-        try:
-            data = json.loads(pathlib.Path(rp).read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            tampered_receipts.append({"path": rp, "reason": f"Invalid JSON: {exc}"})
-            continue
-        if not isinstance(data, dict):
-            tampered_receipts.append({"path": rp, "reason": "Receipt JSON root must be an object"})
-            continue
-        body = {k: v for k, v in data.items() if k != "receipt_sha256"}
-        if canonical_sha256(body) != vr.get("computed_sha256"):
-            tampered_receipts.append({"path": rp, "reason": "sha256_changed_during_read"})
-            continue
         verified_receipts.append(rp)
         _flatten_receipt(data, dotted, dotted_conflicts, leaf, leaf_conflicts)
 
     ungrounded_claims: list[dict] = []
     grounded_count = 0
+
+    if not claims:
+        ungrounded_claims.append({"key": "", "reason": "empty_claims"})
 
     for key, claimed_val in claims.items():
         norm_key = re.sub(r"\[(\d+)\]", r".\1", key)
@@ -316,14 +584,12 @@ def ground_claims_against_receipts(claims: dict, receipt_paths: list[str], *, to
     }
 
 def summarize_bridge(json_path: str) -> dict:
-    p = pathlib.Path(json_path)
-    if not p.exists():
-        return {"error": f"File not found: {json_path}"}
-    if not p.is_file():
-        return {"error": f"Not a file: {json_path}"}
+    raw_text, read_err = _read_regular_text(json_path)
+    if read_err is not None or raw_text is None:
+        return {"error": read_err or f"Unreadable file: {json_path}"}
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = _loads_strict_json(raw_text)
+    except (json.JSONDecodeError, ValueError) as exc:
         return {"error": f"Invalid JSON: {exc}"}
     if isinstance(data, list):
         jobs = data
@@ -453,6 +719,13 @@ def predict_bf16_ratio_analytic(
         "best_mode": mode,
     }
 
+def _maybe_sign(report: dict, args) -> dict:
+    if args.sign_ed25519:
+        return sign_receipt_ed25519(report, args.sign_ed25519)
+    if args.sign:
+        return sign_receipt(report)
+    return report
+
 def main():
     p = argparse.ArgumentParser(description="XENO & XPv4 Readiness Audit CLI")
     p.add_argument("--rows", type=int, default=4096)
@@ -466,10 +739,14 @@ def main():
     p.add_argument("--alpha-hw", type=float, default=1.0)
     p.add_argument("--eta-kernel", type=float, default=1.0)
     p.add_argument("--sign", action="store_true", help="Attach deterministic SHA-256 receipt")
+    p.add_argument("--sign-ed25519", type=str, default="", help="Sign emitted JSON receipt with RFC 8032 Ed25519 seed (64-char hex or file path)")
     p.add_argument("--verify-receipt", type=str, default="", help="Verify a signed JSON receipt offline")
+    p.add_argument("--verify-ed25519", type=str, default="", help="Verify an Ed25519-signed JSON receipt offline")
+    p.add_argument("--require-ed25519", action="store_true", help="Require valid RFC 8032 Ed25519 signature for --verify-receipt / --ground-claims")
+    p.add_argument("--pubkey", type=str, default="", help="Expected Ed25519 public key (64-char hex or file path); implies --require-ed25519")
     p.add_argument("--ground-claims", type=str, default="", help="Verify claims JSON against signed receipt JSON files")
     p.add_argument("--receipts", nargs="+", default=[], help="Signed receipt JSON files for --ground-claims")
-    p.add_argument("--tol", type=float, default=1e-6, help="Absolute numeric tolerance for --ground-claims / --repro-diff")
+    p.add_argument("--tol", type=float, default=None, help="Absolute numeric tolerance (default: 1e-6 for --ground-claims, 0.0 for --repro-diff)")
     p.add_argument("--rtol", type=float, default=0.0, help="Relative numeric tolerance for --repro-diff")
     p.add_argument("--repro-diff", nargs=2, metavar=("REF", "CUR"), help="Normalize & diff two CI/local benchmark stdout captures")
     p.add_argument("--predict-bf16-ratio", action="store_true", help="Compute analytic N-09 XENO BF16 compression ratio")
@@ -477,49 +754,63 @@ def main():
     p.add_argument("--exc-rate", type=float, default=0.0, help="Exception fraction p_exc in [0, 1] for --predict-bf16-ratio")
     p.add_argument("--padding", type=float, default=1.0, help="Block padding factor P >= 1.0 for --predict-bf16-ratio")
     a = p.parse_args()
+
+    def _emit_error(obj: dict, rc: int = 1):
+        print(json.dumps(obj, indent=2, allow_nan=False))
+        sys.exit(rc)
+
     if a.repro_diff:
         try:
-            ref_path, cur_path = pathlib.Path(a.repro_diff[0]), pathlib.Path(a.repro_diff[1])
-            if not ref_path.is_file():
-                raise ValueError(f"Reference file not found: {ref_path}")
-            if not cur_path.is_file():
-                raise ValueError(f"Current file not found: {cur_path}")
-            ref_text = ref_path.read_text(encoding="utf-8")
-            cur_text = cur_path.read_text(encoding="utf-8")
-            atol = 0.0 if a.tol == 1e-6 and "--tol" not in sys.argv else a.tol
+            ref_text, ref_err = _read_regular_text(a.repro_diff[0])
+            if ref_err is not None or ref_text is None:
+                raise ValueError(ref_err or f"Reference file not found: {a.repro_diff[0]}")
+            cur_text, cur_err = _read_regular_text(a.repro_diff[1])
+            if cur_err is not None or cur_text is None:
+                raise ValueError(cur_err or f"Current file not found: {a.repro_diff[1]}")
+            atol = 0.0 if a.tol is None else a.tol
             rep = compare_repro_outputs(ref_text, cur_text, atol=atol, rtol=a.rtol)
+            out = _maybe_sign(rep, a)
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            rep = {
+            out = {
                 "tool": "xeno-audit-cli",
                 "version": VERSION,
                 "passed": False,
                 "status": "ERROR",
                 "error": str(exc),
             }
-        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
+            _emit_error(out, 1)
+        print(json.dumps(out, indent=2, allow_nan=False))
         sys.exit(0 if rep["passed"] else 1)
     if a.predict_bf16_ratio:
         try:
             rep = predict_bf16_ratio_analytic(a.entropy_bits, a.exc_rate, a.padding)
-        except ValueError as exc:
-            rep = {"tool": "xeno-audit-cli", "version": VERSION, "error": str(exc)}
-            print(json.dumps(rep, indent=2))
-            sys.exit(1)
-        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
+            out = _maybe_sign(rep, a)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            _emit_error({"tool": "xeno-audit-cli", "version": VERSION, "error": str(exc)}, 1)
+        print(json.dumps(out, indent=2, allow_nan=False))
         return
     if a.ground_claims:
         try:
-            claims_path = pathlib.Path(a.ground_claims)
-            if not claims_path.is_file():
-                raise ValueError(f"Claims file not found: {a.ground_claims}")
-            claims = json.loads(claims_path.read_text(encoding="utf-8"))
+            claims_raw, claims_err = _read_regular_text(a.ground_claims)
+            if claims_err is not None or claims_raw is None:
+                raise ValueError(claims_err or f"Claims file not found: {a.ground_claims}")
+            claims = _loads_strict_json(claims_raw)
             if not isinstance(claims, dict):
                 raise ValueError("Claims JSON root must be an object")
             if not a.receipts:
                 raise ValueError("--receipts is required with --ground-claims")
-            rep = ground_claims_against_receipts(claims, a.receipts, tol=a.tol)
+            pubkey_hex = _load_hex_arg(a.pubkey, 64, "Ed25519 public key") if a.pubkey else None
+            tol = 1e-6 if a.tol is None else a.tol
+            rep = ground_claims_against_receipts(
+                claims,
+                a.receipts,
+                tol=tol,
+                pubkey_hex=pubkey_hex,
+                require_ed25519=a.require_ed25519 or (pubkey_hex is not None),
+            )
+            out = _maybe_sign(rep, a)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            rep = {
+            out = {
                 "tool": "xeno-audit-cli",
                 "version": VERSION,
                 "passed": False,
@@ -530,22 +821,38 @@ def main():
                 "verified_receipts": [],
                 "error": str(exc),
             }
-        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2, allow_nan=False))
+            _emit_error(out, 1)
+        print(json.dumps(out, indent=2, allow_nan=False))
         sys.exit(0 if rep["passed"] else 1)
-    if a.verify_receipt:
-        res = verify_receipt(a.verify_receipt)
-        print(json.dumps(res, indent=2))
+    if a.verify_ed25519 or a.verify_receipt:
+        target = a.verify_ed25519 or a.verify_receipt
+        req_ed = bool(a.verify_ed25519) or a.require_ed25519 or bool(a.pubkey)
+        try:
+            pubkey_hex = _load_hex_arg(a.pubkey, 64, "Ed25519 public key") if a.pubkey else None
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            _emit_error({"valid": False, "error": str(exc)}, 1)
+        res = verify_receipt(target, pubkey_hex=pubkey_hex, require_ed25519=req_ed)
+        print(json.dumps(res, indent=2, allow_nan=False))
         sys.exit(0 if res.get("valid") else 1)
     if a.bridge_json:
         rep = summarize_bridge(a.bridge_json)
-        print(json.dumps(sign_receipt(rep) if a.sign else rep, indent=2))
+        try:
+            out = _maybe_sign(rep, a)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            _emit_error({"tool": "xeno-audit-cli", "version": VERSION, "error": str(exc)}, 1)
+        print(json.dumps(out, indent=2, allow_nan=False))
         sys.exit(1 if "error" in rep else 0)
     report = {"tool": "xeno-audit-cli", "version": VERSION, "audit": audit_tensor(a.rows, a.cols, a.sparsity), "bench": run_bench(a.bench_iters)}
     if a.budget:
         report["information_budget"] = compute_info_budget(1.0, a.alpha_quant, a.alpha_prune, a.alpha_hw, a.eta_kernel)
-    if a.sign or a.budget:
-        report = sign_receipt(report)
-    print(json.dumps(report, indent=2))
+    try:
+        if a.sign_ed25519:
+            report = sign_receipt_ed25519(report, a.sign_ed25519)
+        elif a.sign or a.budget:
+            report = sign_receipt(report)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        _emit_error({"tool": "xeno-audit-cli", "version": VERSION, "error": str(exc)}, 1)
+    print(json.dumps(report, indent=2, allow_nan=False))
 
 if __name__ == "__main__":
     main()
